@@ -1,0 +1,10 @@
+/data/
+/graph_cache*/
+/gui_session*/
+/route_*.csv
+/route_*.geojson
+
+__pycache__/
+*.py[cod]
+/.venv/
+/venv/

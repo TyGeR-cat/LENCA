@@ -1,0 +1,4 @@
+numpy
+osmium>=4.0
+pyproj
+Pillow
