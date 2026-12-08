@@ -56,6 +56,7 @@ HOST = "127.0.0.1"
 PORT = 8765
 WORK_DIR = "gui_session"
 JOURNAL_FILE = "steps.csv"
+DEFAULT_DEAD_ZONE = 0.05
 SHOW_ROWS = 50                 # маршрутов на странице списка
 VECTOR_LIMIT = 150             # при большом числе совпадений используем обзорный слой
 MAX_SAVE_ROWS = 3_000_000      # больше строк в CSV не пишем (слишком долго и тяжело)
@@ -155,12 +156,14 @@ def sync_journal(work_dir, steps):
 
     table = io.StringIO(newline="")
     writer = csv.writer(table, delimiter=fr.CSV_DELIMITER)
-    writer.writerow(("step", "time", "length_m", "roads", "tolerance_percent", "after_road", "matches"))
+    writer.writerow(("step", "time", "length_m", "roads", "tolerance_percent", "after_road", "matches",
+                     "dead_zone_percent"))
     for step in steps:
         length = str(step["length"]).replace(".", fr.CSV_DECIMAL)
         tolerance = format(step["tol"] * 100, ".12g").replace(".", fr.CSV_DECIMAL)
+        dead_zone = format(step_dead_zone(step) * 100, ".12g").replace(".", fr.CSV_DECIMAL)
         writer.writerow((step["step"], step["time"], length, step["roads"], tolerance,
-                         step["after_road"], step["count"]))
+                         step["after_road"], step["count"], dead_zone))
     data = table.getvalue().encode(fr.CSV_ENCODING)
     if path.exists() and path.read_bytes() == data:
         return
@@ -181,6 +184,7 @@ def state(work_dir):
         "current_csv": step_source(steps[-1]) if steps else "",
         "journal_error": journal_error,
         "tolerance": fr.TOLERANCE,
+        "dead_zone": DEFAULT_DEAD_ZONE,
         "segments": int(len(G["seg_len"])),
         "cache": fr.CACHE_DIR,
         "show_rows": SHOW_ROWS,
@@ -191,7 +195,7 @@ def state(work_dir):
 # ТАБЛИЦА ВАРИАНТОВ
 # ============================================================
 
-def make_rows(cand, pending, length, first_mid):
+def make_rows(cand, pending, length, first_mid, scores):
     """Строки для таблицы: начало и конец маршрута с координатами."""
     tail = fr.arc_tail(G, cand[:, 0])
     head = fr.arc_head(G, cand[:, -1])
@@ -219,6 +223,7 @@ def make_rows(cand, pending, length, first_mid):
             "end_degree": degree[i],
             "legs": legs[i].astype(int).tolist(),
             "junction_degrees": junction_degrees[i],
+            "match_percent": float(scores[i] * 100) if scores is not None else None,
             "names": fr.arc_road_names(G, last),
             "map": map_route(G, cand[i], pending, length, first_mid),
         })
@@ -241,16 +246,74 @@ def parse_number(body, key, label, minimum=None):
 # API
 # ============================================================
 
+def read_tolerances(body):
+    outer = parse_number(body, "tol", "Внешний допуск, %", 0) / 100
+    inner = (parse_number(body, "dead_zone", "Зона нечувствительности, %", 0) / 100
+             if "dead_zone" in body else min(DEFAULT_DEAD_ZONE, outer))
+    if inner > outer:
+        raise UserError("Зона нечувствительности должна быть не шире внешнего допуска.")
+    return inner, outer
+
+
+def step_dead_zone(step):
+    return step.get("dead_zone", min(DEFAULT_DEAD_ZONE, step["tol"]))
+
+
+def previous_measurements(work_dir, source, columns):
+    """Восстанавливаем замеры для участков из цепочки сохранённых шагов."""
+    if not source or columns < 2:
+        return ()
+    steps = {
+        os.path.normcase(os.path.abspath(step_source(step))): step
+        for step in read_session(work_dir)["steps"]
+    }
+    measurements = []
+    for column in range(columns - 2, -1, -1):
+        step = steps.get(os.path.normcase(os.path.abspath(source)))
+        if not step:
+            break
+        if step.get("measured", True) and step["length"] > 0:
+            measurements.append((column, step["length"], step_dead_zone(step),
+                                 step["tol"], bool(step.get("first_mid"))))
+        source = step.get("source", "")
+        if not source:
+            break
+    return tuple(reversed(measurements))
+
+
+def distance_membership(lengths, measured, inner, outer, minimum_only):
+    """Степень соответствия длины в диапазоне от 0 до 1."""
+    delta = (measured - lengths.astype(np.float64)) / measured
+    error = np.maximum(delta, 0) if minimum_only else np.abs(delta)
+    if outer == inner:
+        return (error <= np.nextafter(inner, np.inf)).astype(np.float64)
+    scores = np.clip((outer - error) / (outer - inner), 0, 1)
+    scores[error <= np.nextafter(inner, np.inf)] = 1
+    scores[error >= np.nextafter(outer, -np.inf)] = 0
+    return scores
+
+
+def route_scores(view, measurements):
+    if not measurements:
+        return None
+    scores = np.ones(len(view), dtype=np.float64)
+    for column, measured, inner, outer, minimum_only in measurements:
+        lengths = fr.arc_length(G, view[:, column])
+        scores *= distance_membership(lengths, measured, inner, outer, minimum_only)
+    return scores
+
+
 def api_state(body):
     return state(body.get("work_dir") or WORK_DIR)
 
 
 def api_preview(body):
     """Варианты для дороги, по которой едем сейчас (минимум без максимума)."""
-    tol = parse_number(body, "tol", "Допуск, %", 0) / 100
+    inner, tol = read_tolerances(body)
     offset = max(0, int(body.get("offset") or 0))
 
-    cand, pending = load_candidates(body.get("csv"))
+    source = (body.get("csv") or "").strip()
+    cand, pending = load_candidates(source)
     first = cand is None
 
     raw_length = str(body.get("length", "")).strip()
@@ -260,16 +323,22 @@ def api_preview(body):
         return {"need_length": True, "count": 0, "rows": [], "pending": True, "first": first}
 
     first_mid = bool(body.get("first_mid", True)) if first else False
-    key = (None if first else _csv_cache["key"], length, tol, first_mid)
+    columns = 1 if first else cand.shape[1]
+    measurements = previous_measurements(body.get("work_dir") or WORK_DIR, source, columns)
+    if pending and length > 0:
+        measurements += ((columns - 1, length, inner, tol, True),)
+    key = (None if first else _csv_cache["key"], length, tol, first_mid, measurements)
     if _preview_cache.get("key") != key:
         view = fr.preview_candidates(G, cand, pending, length, tol)
         lengths = fr.arc_length(G, view[:, -1])
-        order = np.argsort(lengths, kind="stable")
+        scores = route_scores(view, measurements)
+        order = np.lexsort((lengths, -scores)) if scores is not None else np.argsort(lengths, kind="stable")
         layer = overview(G, view, pending, length, first_mid) if len(view) > VECTOR_LIMIT else None
-        _preview_cache.update(key=key, view=view, order=order, layer=layer)
-    view, order, layer = (_preview_cache[key] for key in ("view", "order", "layer"))
+        _preview_cache.update(key=key, view=view, order=order, layer=layer, scores=scores)
+    view, order, layer, scores = (_preview_cache[key] for key in ("view", "order", "layer", "scores"))
     page = order[offset:offset + SHOW_ROWS]
-    rows = make_rows(view[page], pending, length, first_mid) if len(page) else []
+    rows = make_rows(view[page], pending, length, first_mid,
+                     scores[page] if scores is not None else None) if len(page) else []
     other = np.concatenate((order[:offset], order[offset + SHOW_ROWS:])) if len(view) <= VECTOR_LIMIT else []
 
     return {
@@ -281,6 +350,7 @@ def api_preview(body):
             map_route(G, view[i], pending, length, first_mid) for i in other
         ] if layer is None else [],
         "page_size": SHOW_ROWS,
+        "scored_legs": len(measurements),
         "pending": bool(pending),
         "first": first,
         "roads_in_route": int(view.shape[1]) if len(view) else 0,
@@ -393,7 +463,7 @@ def api_step(body):
     """Подтверждаем перекрёсток и сохраняем состояние поиска."""
     work_dir = (body.get("work_dir") or WORK_DIR).strip()
     length = parse_number(body, "length", "Длина", 0)
-    tol = parse_number(body, "tol", "Допуск, %", 0) / 100
+    inner, tol = read_tolerances(body)
     roads = int(parse_number(body, "roads", "Дорог на перекрёстке", 1))
     first_mid = bool(body.get("first_mid", True))
 
@@ -425,7 +495,8 @@ def api_step(body):
         np.save(f, new, allow_pickle=False)
 
     session["steps"].append({
-        "step": number, "length": length, "tol": tol, "roads": roads,
+        "step": number, "length": length, "tol": tol, "dead_zone": inner, "roads": roads,
+        "measured": bool(pending),
         "first_mid": first_mid if cand is None else None,
         "source": (body.get("csv") or "").strip(), "snapshot": path,
         "after_road": int(after_road), "count": int(len(new)),
@@ -480,7 +551,7 @@ def api_save_preview(body):
     """Сохраняет текущий список (с фильтром по длине) в CSV для просмотра в Excel."""
     work_dir = (body.get("work_dir") or WORK_DIR).strip()
     length = parse_number(body, "length", "Длина", 0)
-    tol = parse_number(body, "tol", "Допуск, %", 0) / 100
+    _, tol = read_tolerances(body)
 
     cand, pending = load_candidates(body.get("csv"))
     view = fr.preview_candidates(G, cand, pending, length, tol)
@@ -542,7 +613,8 @@ PAGE = r"""<!DOCTYPE html>
   button:disabled { opacity:.5; cursor:default; }
   #length { width: 130px; font-size:18px; }
   #roads { width: 70px; font-size:18px; }
-  #tol { width: 70px; }
+  #tol, #deadZone { width: 70px; }
+  .route-score { color:var(--accent); font-weight:600; }
   #demoNodes { width:64px; }
   .hint { color:var(--muted); font-size:13px; }
   #status { margin: 8px 0; min-height: 20px; font-weight:600; }
@@ -605,8 +677,11 @@ PAGE = r"""<!DOCTYPE html>
       первую дорогу начали посреди неё (максимума длины нет)</label></div>
   <div class="row">
     <label>Пройдено по дороге, м: <input type="number" id="length" min="0" step="10" autofocus></label>
-    <label>Допуск, %: <input type="number" id="tol" min="0" step="1"></label>
-    <span class="hint">пока не доехали до перекрёстка, длину можно менять: показываются варианты не короче этой длины</span>
+    <label>Зона нечувствительности, ±%
+      <input type="number" id="deadZone" min="0" step="any" title="Внутри зоны соответствие равно 100%"></label>
+    <label>Внешний допуск, ±%
+      <input type="number" id="tol" min="0" step="any" title="На границе допуска оценка снижается до 0%"></label>
+    <span class="hint">До подтверждения перекрёстка оценка снижается только для слишком коротких дорог.</span>
   </div>
   <div class="row">
     <label>Дорог на перекрёстке: <input type="number" id="roads" min="1" max="9" value="3"></label>
@@ -697,7 +772,7 @@ async function api(path, body) {
 
 function fields() {
   return { work_dir: $('workdir').value.trim(), csv: $('csv').value.trim(), length: $('length').value,
-           tol: $('tol').value, roads: $('roads').value, first_mid: $('firstMid').checked };
+           tol: $('tol').value, dead_zone: $('deadZone').value, roads: $('roads').value, first_mid: $('firstMid').checked };
 }
 
 function setStatus(text, kind) { const s = $('status'); s.textContent = text; s.className = kind || ''; }
@@ -753,7 +828,11 @@ function renderResults(d = {rows: [], count: 0}) {
       return '<span class="route-leg">' + arrow + '<span>' +
         meters.toLocaleString('ru') + (i === r.legs.length - 1 ? ' м' : '') + '</span></span>';
     }).join('');
+    const percent = r.match_percent;
+    const score = percent === null ? 'Нет замеров для оценки' : 'Соответствие ' +
+      (percent > 0 && percent < .01 ? '<0,01' : percent.toLocaleString('ru', {maximumFractionDigits: 2})) + '%';
     button.innerHTML = '<strong>' + (offset + i + 1) + '. ' + esc(title) + '</strong>' +
+      '<span class="route-score" title="Оценка по доступным замерам">' + esc(score) + '</span>' +
       '<span class="route-chain">' + chain + '</span>' +
       '<span class="hint">' + esc(detail) + '</span>';
     button.addEventListener('click', () => {
@@ -775,6 +854,7 @@ function renderState(st) {
   $('workdir').value = st.work_dir;
   $('csv').value = st.current_csv;
   if (!$('tol').value) { $('tol').value = Math.round(st.tolerance * 100); }
+  if (!$('deadZone').value) { $('deadZone').value = st.dead_zone * 100; }
   $('graphinfo').textContent = 'Граф: ' + st.segments.toLocaleString('ru') + ' участков (кеш: ' + st.cache + ')';
   steps = st.steps;
   if (previous && (previous.snapshot || previous.csv) !==
@@ -810,6 +890,7 @@ async function reviewPreview() {
   setStatus('Загружаем результаты шага…', '');
   try {
     const d = await api('/api/preview', {
+      work_dir: $('workdir').value.trim(),
       csv: step.snapshot || step.csv, length: '', tol: step.tol * 100, offset,
     });
     if (current !== reviewSeq) { return; }
@@ -903,7 +984,7 @@ async function simple(path, okText) {
   } catch (e) { setStatus(e.message, 'err'); }
 }
 
-const inputIds = ['workdir', 'csv', 'length', 'tol', 'roads', 'firstMid'];
+const inputIds = ['workdir', 'csv', 'length', 'tol', 'deadZone', 'roads', 'firstMid'];
 const demoControls = [...inputIds, 'reach', 'undo', 'reset', 'savePreview', 'demoNodes'];
 
 function setDemoMessage(run, message) {
@@ -975,6 +1056,7 @@ async function startDemo() {
     routeMap.setReference(plan.reference);
     renderState(st);
     $('tol').value = 3;
+    $('deadZone').value = 1;
     $('firstMid').checked = false;
     $('length').value = '';
     renderResults();
@@ -1022,6 +1104,7 @@ async function refreshStateFor(workDir) {
 
 $('length').addEventListener('input', schedulePreview);
 $('tol').addEventListener('input', schedulePreview);
+$('deadZone').addEventListener('input', schedulePreview);
 $('csv').addEventListener('change', schedulePreview);
 $('firstMid').addEventListener('change', schedulePreview);
 $('workdir').addEventListener('change', refreshState);
