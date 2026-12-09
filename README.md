@@ -1,6 +1,8 @@
 # L.E.N.C.A. - Localized Environment Navigation with Camera. Autonomous
 
 ## Запуск с картой Северо-Западного федерального округа
+Карту можно взять из (можно скачать с ![Planet Osm](https://planet.openstreetmap.org/) или ![Geofabric](https://download.geofabrik.de/russia/index.html))
+Затем положить .osm карту в папку data проекта.
 
 При первом запуске установите зависимости и подготовьте дорожный граф из PowerShell в папке проекта.
 
@@ -31,3 +33,6 @@ GUI открывается по адресу [127.0.0.1:8765](http://127.0.0.1:8
 Чтобы выбрать место для примера, нажмите **Выделить область для демо** и протяните прямоугольник по карте. При запуске демо все дороги эталона будут целиком внутри области. 
 
 Для другой выгрузки запустите `python route_gui.py --input путь_к_файлу --cache отдельный_кеш`.
+
+## Используемые утилиты
+Файлы в директории `osm_converter\` взяты из репозитория [Osm_to_carla_converter_rusia](https://github.com/TyGeR-cat/OSM-to-CARLA-UE5-Editor-Russia).
