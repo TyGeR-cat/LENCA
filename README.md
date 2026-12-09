@@ -1,7 +1,7 @@
 # L.E.N.C.A. - Localized Environment Navigation with Camera. Autonomous
 
 ## Запуск с картой Северо-Западного федерального округа
-Карту можно взять из (можно скачать с ![Planet Osm](https://planet.openstreetmap.org/) или ![Geofabric](https://download.geofabrik.de/russia/index.html))
+Карту можно взять из (можно скачать с [Planet Osm](https://planet.openstreetmap.org/) или [Geofabric](https://download.geofabrik.de/russia/index.html))
 Затем положить .osm карту в папку data проекта.
 
 При первом запуске установите зависимости и подготовьте дорожный граф из PowerShell в папке проекта.
