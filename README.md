@@ -15,7 +15,7 @@
 ![map3](images/map3.jpg)
 
 Также работа с картой и беспилотником:
-![Carla_2](images/carla_2.png)
+![Carla_2](images/Сarla_2.png)
 
 ## Запуск с картой Северо-Западного федерального округа
 Карту можно взять из (можно скачать с [Planet Osm](https://planet.openstreetmap.org/) или [Geofabric](https://download.geofabrik.de/russia/index.html))
