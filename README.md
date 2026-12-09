@@ -1,4 +1,21 @@
 # L.E.N.C.A. - Localized Environment Navigation with Camera. Autonomous
+# Это проект, который может:
+- Найти беспилотное авто без средств GNSS/связи
+- Сгенерировать готовую к использованию карту для CARLA в пару кликов из osm
+- 
+# В разработке сейчас:
+- Запуск беспилотное авто по территории РФ
+- Его визуальная навигация в Carla
+
+# Пример
+Локализация авто(последовательное представление):
+![map0](images/map0.jpg)
+![map1](images/map1.jpg)
+![map2](images/map2.jpg)
+![map3](images/map3.jpg)
+
+Также работа с картой и беспилотником:
+![Carla_1](images/carla_1.png)
 
 ## Запуск с картой Северо-Западного федерального округа
 Карту можно взять из (можно скачать с [Planet Osm](https://planet.openstreetmap.org/) или [Geofabric](https://download.geofabrik.de/russia/index.html))
